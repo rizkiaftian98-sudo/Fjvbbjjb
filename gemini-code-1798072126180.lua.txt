@@ -1,0 +1,303 @@
+-- roburbia_autofarm_all_lots_single.lua (Draft Fallback ProximityPrompt - Belum Teruji)
+-- Catatan: Auto Sell dikunci OFF; tidak mengarang Remote baru; tidak memalsukan kepemilikan.
+
+local Players = game:GetService("Players")
+local Workspace = game:GetService("Workspace")
+
+local LocalPlayer = Players.LocalPlayer
+
+local Config = {
+	Running = false,
+	AutoSell = false, -- Selalu nonaktif
+	IncludeFriendsLots = true,
+	PerEaselCooldown = 8,
+	StartTimeout = 3.0,
+	MaxRetriesPerEasel = 1,
+	MaxPromptDistanceBuffer = 2, -- Toleransi jarak tambahan terhadap MaxActivationDistance
+	PromptCooldown = 1.5,
+	Debug = true,
+}
+
+local State = {
+	Index = 0,
+	BlockedEasels = setmetatable({}, { __mode = "k" }),
+	PromptLastFired = setmetatable({}, { __mode = "k" }),
+	ActiveThread = nil,
+}
+
+local function log(...)
+	if Config.Debug then
+		print("[AutoPaintFallback]", ...)
+	end
+end
+
+local function getCharacterRoot()
+	local char = LocalPlayer.Character
+	if not char then return nil end
+	return char:FindFirstChild("HumanoidRootPart")
+end
+
+local function findValidProximityPrompt(easelModel)
+	if not easelModel then return nil end
+	for _, desc in ipairs(easelModel:GetDescendants()) do
+		if desc:IsA("ProximityPrompt") and desc.Enabled then
+			return desc
+		end
+	end
+	return nil
+end
+
+local function isPromptWithinSafeRange(prompt, root)
+	if not prompt or not root then return false end
+	local parent = prompt.Parent
+	local targetPos = nil
+
+	if parent and parent:IsA("BasePart") then
+		targetPos = parent.Position
+	elseif parent and parent:IsA("Attachment") then
+		targetPos = parent.WorldPosition
+	else
+		local model = prompt:FindFirstAncestorWhichIsA("Model")
+		local primary = model and (model.PrimaryPart or model:FindFirstChildWhichIsA("BasePart", true))
+		if primary then
+			targetPos = primary.Position
+		end
+	end
+
+	if not targetPos then return false end
+	local maxDist = (prompt.MaxActivationDistance or 10) + Config.MaxPromptDistanceBuffer
+	return (root.Position - targetPos).Magnitude <= maxDist
+end
+
+local function trySafeProximityPromptFallback(easelModel)
+	local root = getCharacterRoot()
+	if not root then
+		return false, "NO_CHAR_ROOT"
+	end
+
+	local prompt = findValidProximityPrompt(easelModel)
+	if not prompt then
+		return false, "NO_ENABLED_PROMPT"
+	end
+
+	local lastFired = State.PromptLastFired[prompt]
+	if lastFired and (os.clock() - lastFired) < Config.PromptCooldown then
+		return false, "PROMPT_COOLDOWN"
+	end
+
+	if not isPromptWithinSafeRange(prompt, root) then
+		return false, "PROMPT_OUT_OF_RANGE"
+	end
+
+	if typeof(fireproximityprompt) ~= "function" then
+		return false, "FIREPROXIMITYPROMPT_UNAVAILABLE"
+	end
+
+	State.PromptLastFired[prompt] = os.clock()
+
+	local ok, err = pcall(function()
+		fireproximityprompt(prompt)
+	end)
+
+	if not ok then
+		return false, "PROMPT_ERROR:" .. tostring(err)
+	end
+
+	return true, "PROMPT_FALLBACK_FIRED:" .. prompt.Name
+end
+
+-- Prioritas:
+-- 1) Jalur Remote legacy (jika sudah terverifikasi dan diberikan oleh pemanggil)
+-- 2) Fallback ProximityPrompt yang aman (jarak, Enabled, cooldown, pcall)
+local function dispatchPaintInteraction(easelModel, legacyRemote, legacyArg)
+	if not easelModel or not easelModel.Parent then
+		return false, "INVALID_EASEL"
+	end
+
+	-- 1) Jalur Remote terverifikasi / legacy jika tersedia
+	if legacyRemote and typeof(legacyRemote.FireServer) == "function" then
+		local ok, err = pcall(function()
+			legacyRemote:FireServer(legacyArg or easelModel, "Paint")
+		end)
+		if ok then
+			return true, "LEGACY_REMOTE_FIRED"
+		end
+		log("Legacy remote gagal, mencoba fallback ProximityPrompt:", err)
+	end
+
+	-- 2) Fallback ProximityPrompt yang aman
+	local promptSent, promptReason = trySafeProximityPromptFallback(easelModel)
+	if promptSent then
+		return true, promptReason
+	end
+
+	return false, promptReason
+end
+
+local function isEaselBlocked(easelModel)
+	local untilTime = State.BlockedEasels[easelModel]
+	return untilTime ~= nil and os.clock() < untilTime
+end
+
+local function blockEaselTemporarily(easelModel, seconds)
+	State.BlockedEasels[easelModel] = os.clock() + (seconds or Config.PerEaselCooldown)
+end
+
+local function collectEasels()
+	local playerBuilds = Workspace:FindFirstChild("PlayerBuilds")
+	if not playerBuilds then return {} end
+
+	local root = getCharacterRoot()
+	local rootPos = root and root.Position or Vector3.zero
+
+	local found = {}
+	for _, desc in ipairs(playerBuilds:GetDescendants()) do
+		if desc:IsA("Model") and string.find(string.lower(desc.Name), "easel", 1, true) then
+			if not isEaselBlocked(desc) then
+				local primary = desc.PrimaryPart or desc:FindFirstChildWhichIsA("BasePart", true)
+				if primary then
+					table.insert(found, {
+						model = desc,
+						part = primary,
+						dist = (primary.Position - rootPos).Magnitude,
+					})
+				end
+			end
+		end
+	end
+
+	table.sort(found, function(a, b)
+		return a.dist < b.dist
+	end)
+
+	return found
+end
+
+local function moveToEaselFront(entry)
+	local root = getCharacterRoot()
+	if not root or not entry or not entry.part then return false end
+
+	local targetCFrame = entry.part.CFrame * CFrame.new(0, 0, 4)
+	root.CFrame = CFrame.lookAt(targetCFrame.Position, entry.part.Position)
+	return true
+end
+
+local function safeUnstuck(reason)
+	if reason == "OWNERSHIP_REJECTED" or reason == "NO_ENABLED_PROMPT" or reason == "PROMPT_OUT_OF_RANGE" then
+		log("Lewati returnHome/unstuck untuk alasan:", reason)
+		return
+	end
+	log("Unstuck dipicu:", reason)
+end
+
+local function runLoop()
+	while Config.Running do
+		Config.AutoSell = false
+
+		local easels = collectEasels()
+		if #easels == 0 then
+			task.wait(1)
+			continue
+		end
+
+		State.Index = (State.Index % #easels) + 1
+		local current = easels[State.Index]
+
+		if not Config.Running then break end
+
+		if moveToEaselFront(current) then
+			local okStart = false
+			for attempt = 1, Config.MaxRetriesPerEasel do
+				if not Config.Running then break end
+
+				-- Sambungkan legacyRemote dari script utama jika memang ingin dicoba dulu;
+				-- set ke nil untuk menguji murni fallback ProximityPrompt.
+				local sent, info = dispatchPaintInteraction(current.model, nil, current.model)
+				log("Easel:", current.model:GetFullName(), "Attempt:", attempt, "Result:", sent, info)
+
+				if sent then
+					task.wait(Config.StartTimeout)
+					okStart = true
+					break
+				else
+					blockEaselTemporarily(current.model, Config.PerEaselCooldown)
+					safeUnstuck("OWNERSHIP_REJECTED")
+				end
+			end
+
+			if not okStart then
+				blockEaselTemporarily(current.model, Config.PerEaselCooldown)
+			end
+		end
+
+		task.wait(0.35)
+	end
+end
+
+local API = {}
+
+function API.Start()
+	if Config.Running then return end
+	Config.Running = true
+	Config.AutoSell = false
+	State.ActiveThread = task.spawn(runLoop)
+	log("Auto Painting dimulai.")
+end
+
+function API.Stop()
+	Config.Running = false
+	log("Auto Painting dihentikan.")
+end
+
+function API.SetAutoSell(_enabled)
+	Config.AutoSell = false
+	log("Auto Sell dikunci ke FALSE.")
+end
+
+local function mountMinimalControls()
+	local playerGui = LocalPlayer:WaitForChild("PlayerGui")
+	local existing = playerGui:FindFirstChild("RoburbiaPaintFallbackUI")
+	if existing then existing:Destroy() end
+
+	local gui = Instance.new("ScreenGui")
+	gui.Name = "RoburbiaPaintFallbackUI"
+	gui.ResetOnSpawn = false
+	gui.Parent = playerGui
+
+	local frame = Instance.new("Frame")
+	frame.Size = UDim2.fromOffset(180, 74)
+	frame.Position = UDim2.fromScale(0.02, 0.5)
+	frame.Parent = gui
+
+	local startBtn = Instance.new("TextButton")
+	startBtn.Size = UDim2.fromOffset(80, 32)
+	startBtn.Position = UDim2.fromOffset(8, 8)
+	startBtn.Text = "Start"
+	startBtn.Parent = frame
+
+	local stopBtn = Instance.new("TextButton")
+	stopBtn.Size = UDim2.fromOffset(80, 32)
+	stopBtn.Position = UDim2.fromOffset(92, 8)
+	stopBtn.Text = "Stop"
+	stopBtn.Parent = frame
+
+	local statusLbl = Instance.new("TextLabel")
+	statusLbl.Size = UDim2.fromOffset(164, 22)
+	statusLbl.Position = UDim2.fromOffset(8, 44)
+	statusLbl.Text = "AutoSell: OFF"
+	statusLbl.Parent = frame
+
+	startBtn.MouseButton1Click:Connect(function()
+		API.Start()
+		statusLbl.Text = "Status: RUNNING"
+	end)
+
+	stopBtn.MouseButton1Click:Connect(function()
+		API.Stop()
+		statusLbl.Text = "Status: STOPPED"
+	end)
+end
+
+mountMinimalControls()
+
+return API
